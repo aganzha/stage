@@ -222,3 +222,38 @@ keyed by path and always survives.
   expansion-state snapshot; the full-refresh path was already in use for
   multi-file monitor events, so worst-case behavior did not regress.
 
+## Push, shallow clones and remote-tracking refs (remote.rs)
+
+How push works end-to-end and why it can "succeed" without the UI noticing.
+
+### Push flow
+
+`Event::Push` → `hb_updater(HbUpdateData::Push)` (spinner on push_btn) →
+`Status::push` (remotes.rs) → dialog (remote + branch name + "set upstream") →
+`gio::spawn_blocking(remote::push)`.
+
+`remote::push`: ensure the remote's default fetch refspec exists (see below),
+build refspec `refs/heads/<branch>:refs/heads/<remote_ref>` (or
+`refs/tags/<t>:refs/tags/<t>` for tags), `make_authorized_remote` (connects —
+this is where credentials/certificate callbacks fire), then
+`remote.push(&[refspec], Some(&mut opts))` with callbacks from
+`set_remote_callbacks` (sideband progress, push_update_reference,
+push_negotiation, ...).
+
+UI state after the push is driven by events: on success `remote::push` sends
+`Event::Toast` and `Event::Upstream(get_upstream(path))`; `Event::Upstream` and
+`Event::UpstreamProgress` both trigger `hb_updater(HbUpdateData::Upstream)`
+which clears the spinner. The error paths in remotes.rs send
+`UpstreamProgress` themselves; the success path does NOT — it used to rely
+entirely on libgit2's update_tips callback.
+
+
+Note: `HbUpdateData::Unsynced` is only recomputed on `Event::Head` /
+`Event::Upstream`; after push, head oid == new tracking ref oid, so the
+push button goes back to "in sync" via the `Event::Upstream` handler.
+
+### Remaining push-slowness work
+
+libgit2 push still walks the full history to build the pack — the shallow
+clone workaround is manual so far (no in-app shallow-clone creation yet, no
+flatpak-spawn shelling out to git cli allowed on flathub).

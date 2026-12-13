@@ -291,6 +291,21 @@ pub fn push(
 ) -> Result<(), RemoteResponse> {
     let repo = git2::Repository::open(path.clone())?;
 
+    // libgit2 updates remote-tracking refs after a push only through a
+    // matching fetch refspec (git_push_update_tips). Shallow clones made with
+    // --depth imply --single-branch and lack the refspec for other branches —
+    // make sure the default fetch refspec exists.
+    {
+        let mut cfg = repo.config()?;
+        let fetch_key = format!("remote.{}.fetch", remote_name);
+        if cfg.get_string(&fetch_key).is_err() {
+            cfg.set_str(
+                &fetch_key,
+                &format!("+refs/heads/*:refs/remotes/{}/*", remote_name),
+            )?;
+        }
+    }
+
     let head_ref = repo.head()?;
     assert!(head_ref.is_branch());
     let head_ref_name = head_ref.name().ok_or("head ref has no name".to_string())?;
@@ -315,41 +330,14 @@ pub fn push(
 
     let mut callbacks = authorizer.callbacks();
 
-    callbacks.update_tips({
-        let remote_ref = remote_ref.clone();
-        let sender = sender.clone();
-        let remote_name = remote_name.clone();
-        move |updated_ref, oid1, oid2| {
-            debug!(
-                "updated local references {:?} {:?} {:?}",
-                updated_ref, oid1, oid2
-            );
-            if tracking_remote {
-                let refspec = format!("{}/{}", remote_name, &remote_ref);
-                branch
-                    .set_upstream(Some(&refspec))
-                    .expect("cant set upstream");
-            }
-            sender
-                .send_blocking(crate::Event::Toast((String::from(updated_ref), true)))
-                .expect("cant send through channel");
-            match get_upstream(path.clone()) {
-                Ok(head) => {
-                    sender
-                        .send_blocking(crate::Event::Upstream(Some(head)))
-                        .expect("Could not send through channel");
-                }
-                Err(err) => {
-                    debug!("cant get Upstream {:?}", err);
-                    sender
-                        .send_blocking(crate::Event::Upstream(None))
-                        .expect("Could not send through channel");
-                }
-            }
-            // todo what is this?
-            true
-        }
-    });
+    // NOTE: no update_tips callback here on purpose. libgit2 updates
+    // remote-tracking refs and fires update_tips after a push only when the
+    // remote has a fetch refspec matching the pushed ref (see
+    // git_push_update_tips in libgit2 push.c). Shallow clones (--depth implies
+    // --single-branch) have a refspec limited to the originally cloned branch,
+    // so for any other branch the callback silently never fires while the
+    // push itself succeeds. The bookkeeping is done below, after the push,
+    // unconditionally.
 
     let response = set_remote_callbacks(&mut callbacks);
     opts.remote_callbacks(callbacks);
@@ -381,6 +369,40 @@ pub fn push(
             response_result.body.replace(body.clone());
         }
         return Err(response_result);
+    }
+
+    // The push reached the remote. Update the local remote-tracking ref and
+    // the branch upstream ourselves (see the update_tips note above) and
+    // report success to the UI, which otherwise would spin forever.
+    if !is_tag {
+        let remote_tracking_ref = format!("refs/remotes/{}/{}", remote_name, remote_ref);
+        if let Some(oid) = branch.get().target() {
+            if let Err(err) = repo.reference(&remote_tracking_ref, oid, true, "update by push") {
+                debug!("push. cant create remote-tracking ref {:?}", err);
+            }
+        }
+        if tracking_remote {
+            let upstream_name = format!("{}/{}", remote_name, remote_ref);
+            if let Err(err) = branch.set_upstream(Some(&upstream_name)) {
+                debug!("push. cant set upstream {:?}", err);
+            }
+        }
+        sender
+            .send_blocking(crate::Event::Toast((remote_tracking_ref.clone(), true)))
+            .expect("cant send through channel");
+    }
+    match get_upstream(path) {
+        Ok(head) => {
+            sender
+                .send_blocking(crate::Event::Upstream(Some(head)))
+                .expect("Could not send through channel");
+        }
+        Err(err) => {
+            debug!("push. cant get Upstream {:?}", err);
+            sender
+                .send_blocking(crate::Event::Upstream(None))
+                .expect("Could not send through channel");
+        }
     }
     Ok(())
 }
