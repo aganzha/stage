@@ -8,9 +8,9 @@ use async_channel::Sender;
 use git2;
 use log::{debug, trace};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
@@ -300,17 +300,88 @@ impl Drop for TempDirGuard {
     }
 }
 
+// shallow push only pays off on huge repos: on a small one the direct
+// push is faster than any clone round trip. size-pack is reported by
+// count-objects in KiB.
+const SHALLOW_PUSH_MIN_PACK_KIB: u64 = 512 * 1024;
+
+fn repo_is_large(path: &Path) -> bool {
+    let output = match Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(["count-objects", "-v"])
+        .output()
+    {
+        Ok(output) if output.status.success() => output,
+        _ => return false,
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines() {
+        if let Some(value) = line.strip_prefix("size-pack: ") {
+            match value.trim().parse::<u64>() {
+                Ok(kib) => {
+                    debug!("count-objects size-pack {} KiB", kib);
+                    return kib >= SHALLOW_PUSH_MIN_PACK_KIB;
+                }
+                Err(err) => {
+                    debug!("cant parse size-pack {:?}: {}", value, err);
+                    return false;
+                }
+            }
+        }
+    }
+    debug!("count-objects has no size-pack line");
+    false
+}
+
+// The shallow clone must contain every local-only commit (the ones the
+// remote does not have yet) and stop right at the first commit that is
+// already a part of the remote history - that is the shallow boundary.
+// Depth is counted in commits from the branch tip.
+const MAX_SHALLOW_DEPTH: usize = 1000;
+
+fn shallow_depth(repo: &git2::Repository, remote_name: &str) -> Option<usize> {
+    let mut remote_walk = repo.revwalk().ok()?;
+    remote_walk
+        .push_glob(&format!("refs/remotes/{}/*", remote_name))
+        .ok()?;
+    let remote_oids: HashSet<git2::Oid> = remote_walk.filter_map(|oid| oid.ok()).collect();
+    if remote_oids.is_empty() {
+        debug!("no remote tracking refs for {:?}", remote_name);
+        return None;
+    }
+    let mut head_walk = repo.revwalk().ok()?;
+    head_walk.push_head().ok()?;
+    head_walk.set_sorting(git2::Sort::TIME).ok()?;
+    let mut depth: usize = 0;
+    for oid in head_walk {
+        let oid = oid.ok()?;
+        depth += 1;
+        if remote_oids.contains(&oid) {
+            debug!("shallow push base {} at depth {}", oid, depth);
+            return Some(depth);
+        }
+        if depth >= MAX_SHALLOW_DEPTH {
+            debug!("no remote base commit within {} commits", MAX_SHALLOW_DEPTH);
+            return None;
+        }
+    }
+    debug!("branch history has no remote base commit at all");
+    None
+}
+
 // Push takes enormous amount of time on huge repos: libgit2 opens the
 // boundary commit's root tree and recursively inflates every tree object
 // beneath it for every commit between tip and merge base to build the
 // pack. In a monorepo with many packs (often through alternates) that is
 // megabytes of tree entries and minutes of work.
 //
-// Trick: make a depth-1 (shallow) clone of this very local repo into a
-// temp dir (fast, local transport over file://), then push from that
-// shallow clone to the real remote. The remote already has everything
-// below the merge base, so the shallow snapshot contains exactly the
-// objects the remote is missing. Requires git server side >= 1.9.
+// Trick: make a shallow clone of this very local repo into a temp dir
+// (fast, local transport over file://), cut at the first commit the
+// remote already has, then push from that shallow clone to the real
+// remote. The remote already has everything below the shallow boundary,
+// so the shallow snapshot contains exactly the objects the remote is
+// missing. Only done for large repos. Requires git server side >= 1.9.
 // libgit2 handles shallow repos during push:
 // https://github.com/libgit2/libgit2/issues/6973
 fn shallow_push(
@@ -334,11 +405,13 @@ fn shallow_push(
         .to_string();
     let branch_short = head_ref
         .shorthand()
-        .ok_or_else(|| {
-            ShallowPushError::Setup(git2::Error::from_str("head ref has no shorthand"))
-        })?
+        .ok_or_else(|| ShallowPushError::Setup(git2::Error::from_str("head ref has no shorthand")))?
         .to_string();
-    let mut branch = git2::Branch::wrap(head_ref);
+    let head_oid = head_ref.target().ok_or_else(|| {
+        ShallowPushError::Setup(git2::Error::from_str(
+            "head ref does not point to an object",
+        ))
+    })?;
 
     let refspec = format!("{}:refs/heads/{}", head_ref_name, remote_ref);
     trace!("shallow_push. refspec {}", refspec);
@@ -347,14 +420,9 @@ fn shallow_push(
         let remote = repo
             .find_remote(&remote_name)
             .map_err(ShallowPushError::Setup)?;
-        remote
-            .url()
-            .map(|u| u.to_string())
-            .ok_or_else(|| {
-                ShallowPushError::Setup(git2::Error::from_str(
-                    "remote has no url configured",
-                ))
-            })?
+        remote.url().map(|u| u.to_string()).ok_or_else(|| {
+            ShallowPushError::Setup(git2::Error::from_str("remote has no url configured"))
+        })?
     };
 
     let workdir = repo
@@ -362,6 +430,19 @@ fn shallow_push(
         .ok_or_else(|| ShallowPushError::Setup(git2::Error::from_str("repo has no workdir")))?
         .canonicalize()
         .map_err(|err| ShallowPushError::Setup(git2::Error::from_str(&err.to_string())))?;
+
+    if !repo_is_large(&path) {
+        return Err(ShallowPushError::Setup(git2::Error::from_str(
+            "repo is small enough for the direct push",
+        )));
+    }
+    let depth = shallow_depth(&repo, &remote_name).ok_or_else(|| {
+        ShallowPushError::Setup(git2::Error::from_str(
+            "could not find a base commit that the remote already has",
+        ))
+    })?;
+    debug!("shallow push depth {}", depth);
+    let depth_str = depth.to_string();
 
     let tmp = std::env::temp_dir().join(format!(
         "stage-shallow-push-{}-{}",
@@ -391,7 +472,7 @@ fn shallow_push(
         .args([
             "clone",
             "--depth",
-            "1",
+            &depth_str,
             "--single-branch",
             "--no-checkout",
             "-b",
@@ -442,40 +523,12 @@ fn shallow_push(
     let mut opts = git2::PushOptions::new();
     let mut callbacks = authorizer.callbacks();
 
-    callbacks.update_tips({
-        let remote_ref = remote_ref.clone();
-        let remote_name = remote_name.clone();
-        let path = path.clone();
-        let sender = sender.clone();
-        move |updated_ref, oid1, oid2| {
-            debug!(
-                "updated local references {:?} {:?} {:?}",
-                updated_ref, oid1, oid2
-            );
-            if tracking_remote {
-                let refspec = format!("{}/{}", remote_name, &remote_ref);
-                branch
-                    .set_upstream(Some(&refspec))
-                    .expect("cant set upstream");
-            }
-            sender
-                .send_blocking(crate::Event::Toast((String::from(updated_ref), true)))
-                .expect("cant send through channel");
-            match get_upstream(path.clone()) {
-                Ok(head) => {
-                    sender
-                        .send_blocking(crate::Event::Upstream(Some(head)))
-                        .expect("Could not send through channel");
-                }
-                Err(err) => {
-                    debug!("cant get Upstream {:?}", err);
-                    sender
-                        .send_blocking(crate::Event::Upstream(None))
-                        .expect("Could not send through channel");
-                }
-            }
-            true
-        }
+    callbacks.update_tips(|updated_ref, oid1, oid2| {
+        debug!(
+            "updated local references {:?} {:?} {:?}",
+            updated_ref, oid1, oid2
+        );
+        true
     });
 
     let response = set_remote_callbacks(&mut callbacks);
@@ -500,6 +553,43 @@ fn shallow_push(
             response_result.body.replace(body.clone());
         }
         return Err(ShallowPushError::Push(response_result));
+    }
+
+    // The push went through the shallow clone, so its remote tracking
+    // ref was created there, not in the original repo (that is why
+    // update_tips above must not try to set the upstream - it would
+    // fail on the missing remote tracking ref). Replicate the direct
+    // push side effects here, on the original repo.
+    let tracking_ref = format!("refs/remotes/{}/{}", remote_name, remote_ref);
+    match repo.reference(&tracking_ref, head_oid, true, "push (shallow)") {
+        Ok(_) => {}
+        Err(err) => debug!("cant create remote tracking ref: {:?}", err),
+    }
+    if tracking_remote {
+        match repo
+            .find_branch(&branch_short, git2::BranchType::Local)
+            .and_then(|mut branch| {
+                branch.set_upstream(Some(&format!("{}/{}", remote_name, remote_ref)))
+            }) {
+            Ok(_) => {}
+            Err(err) => debug!("cant set upstream: {:?}", err),
+        }
+    }
+    sender
+        .send_blocking(crate::Event::Toast((tracking_ref, true)))
+        .expect("cant send through channel");
+    match get_upstream(path.clone()) {
+        Ok(head) => {
+            sender
+                .send_blocking(crate::Event::Upstream(Some(head)))
+                .expect("Could not send through channel");
+        }
+        Err(err) => {
+            debug!("cant get Upstream {:?}", err);
+            sender
+                .send_blocking(crate::Event::Upstream(None))
+                .expect("Could not send through channel");
+        }
     }
     Ok(())
 }
