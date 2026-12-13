@@ -926,16 +926,20 @@ impl Status {
             CursorPosition::CursorLine(kind, fileno, hunkno, _)
             | CursorPosition::CursorHunk(kind, fileno, hunkno) => match kind {
                 DiffKind::Staged => {
-                    let diff = self.staged.as_ref().unwrap();
-                    let file = &diff.files[fileno];
-                    let hunk = &file.hunks[hunkno];
-                    return Some((kind, Some(file.path.clone()), Some(hunk.header.clone())));
+                    if let Some(diff) = self.staged.as_ref() {
+                        let file = &diff.files[fileno];
+                        let hunk = &file.hunks[hunkno];
+                        return Some((kind, Some(file.path.clone()), Some(hunk.header.clone())));
+                    }
+                    return None;
                 }
                 DiffKind::Unstaged => {
-                    let diff = self.unstaged.as_ref().unwrap();
-                    let file = &diff.files[fileno];
-                    let hunk = &file.hunks[hunkno];
-                    return Some((kind, Some(file.path.clone()), Some(hunk.header.clone())));
+                    if let Some(diff) = self.unstaged.as_ref() {
+                        let file = &diff.files[fileno];
+                        let hunk = &file.hunks[hunkno];
+                        return Some((kind, Some(file.path.clone()), Some(hunk.header.clone())));
+                    }
+                    return None;
                 }
                 DiffKind::Untracked | DiffKind::Conflicted | DiffKind::Commit => {
                     return Some((kind, None, None));
@@ -943,14 +947,18 @@ impl Status {
             },
             CursorPosition::CursorFile(kind, fileno) => match kind {
                 DiffKind::Staged => {
-                    let diff = self.unstaged.as_ref().unwrap();
-                    let file = &diff.files[fileno];
-                    return Some((kind, Some(file.path.clone()), None));
+                    if let Some(diff) = self.unstaged.as_ref() {
+                        let file = &diff.files[fileno];
+                        return Some((kind, Some(file.path.clone()), None));
+                    }
+                    return None;
                 }
                 DiffKind::Unstaged => {
-                    let diff = self.unstaged.as_ref().unwrap();
-                    let file = &diff.files[fileno];
-                    return Some((kind, Some(file.path.clone()), None));
+                    if let Some(diff) = self.unstaged.as_ref() {
+                        let file = &diff.files[fileno];
+                        return Some((kind, Some(file.path.clone()), None));
+                    }
+                    return None;
                 }
                 DiffKind::Untracked | DiffKind::Conflicted | DiffKind::Commit => {
                     return Some((kind, None, None));
