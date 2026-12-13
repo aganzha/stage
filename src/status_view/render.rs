@@ -75,28 +75,6 @@ pub trait ViewContainer: fmt::Display {
         String::from("unknown")
     }
 
-    fn adopt_view(&self, other_rendered_view: &View) {
-        let view = self.get_view();
-        view.tag_indexes
-            .replace(other_rendered_view.tag_indexes.get());
-        //view.transfer(true);
-        view.display.replace(other_rendered_view.display.get());
-        view.switch.replace(other_rendered_view.switch.get());
-        // state is just active/current
-        // are you sure you want adopt it?
-        // perhaps its better to choose cursor pos propery!
-        view.state.replace(other_rendered_view.state.get());
-    }
-
-    fn enrich_view(
-        &self,
-        rendered: &dyn ViewContainer,
-        _buffer: &TextBuffer,
-        _context: &mut crate::StatusRenderContext,
-    ) {
-        self.adopt_view(rendered.get_view());
-    }
-
     fn walk_down(&self, visitor: &mut dyn FnMut(&dyn ViewContainer)) {
         for child in self.get_children() {
             visitor(child);

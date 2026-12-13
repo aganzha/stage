@@ -32,7 +32,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use crate::status_view::view::View;
+use crate::status_view::view::{Display, View};
 use crate::{
     get_current_repo_status, BlameLine, CurrentWindow, Diff, DiffKind, Event, File as GitFile,
     Head, Search, Selected, State, StatusRenderContext, DARK_CLASS, LIGHT_CLASS,
@@ -419,7 +419,8 @@ impl Status {
     ) {
         if let Some(current_head) = &self.head {
             if let Some(new_head) = &head {
-                new_head.enrich_view(current_head, &txt.buffer(), context);
+                // will be rewritten in place during render
+                new_head.view.display.replace(Display::Pending);
             } else {
                 current_head.erase(&txt.buffer(), context);
             }
@@ -446,7 +447,8 @@ impl Status {
     ) {
         if let Some(rendered) = &mut self.upstream {
             if let Some(new) = &upstream {
-                new.enrich_view(rendered, &txt.buffer(), context);
+                // will be rewritten in place during render
+                new.view.display.replace(Display::Pending);
             } else {
                 rendered.erase(&txt.buffer(), context);
             }
@@ -478,8 +480,9 @@ impl Status {
         txt: &StageView,
         context: &mut StatusRenderContext<'a>,
     ) {
-        if let Some(current_state) = &self.state {
-            state.enrich_view(current_state, &txt.buffer(), context)
+        if self.state.is_some() {
+            // will be rewritten in place during render
+            state.view.display.replace(Display::Pending);
         }
         self.state.replace(state);
         self.render(txt, None, context);
@@ -512,13 +515,13 @@ impl Status {
 
         let mut render_required = false;
 
-        if let Some(rendered) = &mut self.untracked {
+        if let Some(rendered) = &self.untracked {
             render_required = true;
+            let expansions = reconciliation::snapshot(rendered);
             let buffer = &txt.buffer();
-            if let Some(new) = &untracked {
-                new.enrich_view(rendered, buffer, context);
-            } else {
-                rendered.erase(buffer, context);
+            rendered.erase(buffer, context);
+            if let Some(new) = untracked.as_mut() {
+                reconciliation::apply(new, &expansions);
             }
         }
         self.untracked = untracked;
@@ -529,7 +532,7 @@ impl Status {
 
     pub fn update_conflicted<'a>(
         &'a mut self,
-        diff: Option<Diff>,
+        mut diff: Option<Diff>,
         state: Option<State>,
         txt: &StageView,
         window: &ApplicationWindow,
@@ -540,19 +543,20 @@ impl Status {
         context: &mut StatusRenderContext<'a>,
     ) {
         if let Some(state) = state {
-            if let Some(current_state) = &self.state {
-                state.enrich_view(current_state, &txt.buffer(), context)
+            if self.state.is_some() {
+                // will be rewritten in place during render
+                state.view.display.replace(Display::Pending);
             }
             self.state.replace(state);
         }
         let mut render_required = false;
-        if let Some(rendered) = &mut self.conflicted {
+        if let Some(rendered) = &self.conflicted {
             render_required = true;
+            let expansions = reconciliation::snapshot(rendered);
             let buffer = &txt.buffer();
-            if let Some(new) = &diff {
-                new.enrich_view(rendered, buffer, context);
-            } else {
-                rendered.erase(buffer, context);
+            rendered.erase(buffer, context);
+            if let Some(new) = diff.as_mut() {
+                reconciliation::apply(new, &expansions);
             }
         } else if let Some(conflicted) = &diff {
             if self.staged.is_none() && self.unstaged.is_none() && self.last_op.get().is_none() {
@@ -664,18 +668,18 @@ impl Status {
 
     pub fn update_staged<'a>(
         &'a mut self,
-        diff: Option<Diff>,
+        mut diff: Option<Diff>,
         txt: &StageView,
         context: &mut StatusRenderContext<'a>,
     ) {
         let mut render_required = false;
-        if let Some(rendered) = &mut self.staged {
+        if let Some(rendered) = &self.staged {
             render_required = true;
+            let expansions = reconciliation::snapshot(rendered);
             let buffer = &txt.buffer();
-            if let Some(new) = &diff {
-                new.enrich_view(rendered, buffer, context);
-            } else {
-                rendered.erase(buffer, context);
+            rendered.erase(buffer, context);
+            if let Some(new) = diff.as_mut() {
+                reconciliation::apply(new, &expansions);
             }
         } else if let Some(staged) = &diff {
             if self.unstaged.is_none() && self.conflicted.is_none() && self.last_op.get().is_none()
@@ -691,20 +695,20 @@ impl Status {
 
     pub fn update_unstaged<'a>(
         &'a mut self,
-        diff: Option<Diff>,
+        mut diff: Option<Diff>,
         txt: &StageView,
         context: &mut StatusRenderContext<'a>,
     ) {
         let _buffer = &txt.buffer();
 
         let mut render_required = false;
-        if let Some(rendered) = &mut self.unstaged {
+        if let Some(rendered) = &self.unstaged {
             render_required = true;
+            let expansions = reconciliation::snapshot(rendered);
             let buffer = &txt.buffer();
-            if let Some(new) = &diff {
-                new.enrich_view(rendered, buffer, context);
-            } else {
-                rendered.erase(buffer, context);
+            rendered.erase(buffer, context);
+            if let Some(new) = diff.as_mut() {
+                reconciliation::apply(new, &expansions);
             }
         } else if let Some(unstaged) = &diff {
             if self.staged.is_none() && self.conflicted.is_none() && self.last_op.get().is_none() {
