@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use crate::status_view::view::Switch;
 use crate::Diff;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -48,7 +49,11 @@ pub fn apply(diff: &mut Diff, snapshot: &Expansion) {
                 .copied()
                 .unwrap_or(true)
             {
-                hunk.view.set_switch(false);
+                // NOTE: set Switch directly, not set_switch(false):
+                // PendingCollapsion still renders children once (deletion
+                // pass for Settled views), which on fresh (Display::None)
+                // views would insert the lines of a collapsed hunk.
+                hunk.view.switch.replace(Switch::Collapsed);
             }
         }
     }
