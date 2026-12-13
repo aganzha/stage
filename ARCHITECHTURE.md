@@ -209,6 +209,60 @@ keyed by path and always survives.
   render into it), `git/test_conflict.rs`.gtk4 tests render sections and
   assert on buffer content and per-node `get_line_no()` values.
 
+## Remote operations (git/remote.rs)
+
+- All remote auth goes through `make_authorized_remote`: it builds
+  credentials (ssh agent or user/password with a UI prompt round-trip
+  through `Event::UserInputRequired`) and connects. Common callbacks are
+  assembled in `set_remote_callbacks` (sideband progress, push negotiation,
+  certificate check, error collection into `RemoteResponse`).
+- `update_remote` — prune + fetch for every configured remote.
+
+### Push and the shallow-clone trick
+
+`push(path, remote_name, remote_ref, tracking_remote, is_tag, sender)`:
+
+- **Tags** are pushed directly via libgit2 (`remote.push`) — no deep history
+  beneath them, so the slow pack walk does not hurt.
+- **Branches on large repos** go through `shallow_push` first:
+
+  1. *Why*: libgit2's direct push spends minutes on huge repos — to build
+     the pack it walks from the branch tip down to the merge base and
+     inflates the boundary commit's root tree recursively (megabytes of
+     tree entries in a monorepo, objects spread over many packs behind
+     alternates).
+  2. *Gate*: only when `git count-objects -v` reports `size-pack >=
+     SHALLOW_PUSH_MIN_PACK_KIB` (512 MiB) — small repos push directly,
+     which is faster than any clone round-trip.
+  3. *Depth*: `shallow_depth` walks the local commit graph to the first
+     commit reachable from `refs/remotes/<remote>/*` (i.e. already present
+     on the remote) and uses that distance as the clone depth, so the
+     shallow boundary lands exactly on a commit the remote has.
+  4. *Clone*: `git clone --depth N --single-branch --no-checkout file://<repo>`
+     into a temp dir (`TempDirGuard` cleans up). Two hard requirements
+     here:
+     - the clone **must** be done by the `git` cli, not libgit2 — libgit2's
+       local transport cannot do shallow fetch ("shallow fetch is not
+       supported by the local transport"), and a plain-path clone ignores
+       `--depth` (hardlinks the odb). `file://` forces the smart transport;
+     - it is purely local: no network, no credentials involved.
+  5. *Push*: from the shallow clone, libgit2 (`remote.push` with the same
+     callbacks) over ssh to the real remote URL (the clone's `origin` is
+     retargeted via `remote_set_url`). The pack now contains only the
+     local-only commits + their snapshot — seconds instead of minutes.
+     Requires server-side git >= 1.9; libgit2 handles shallow repos during
+     push since 1.9 (libgit2#6973).
+  6. *Fallback*: any preparation failure (`ShallowPushError::Setup`) —
+     small repo, git cli missing, no remote base commit — falls back to
+     the direct libgit2 push. A real push failure
+     (`ShallowPushError::Push`) is reported, not retried.
+  7. *Side effects*: because the push ran in the temp clone, the
+     remote-tracking ref and upstream are created in the **original**
+     repo afterwards: `refs/remotes/<remote>/<branch>` is created via
+     `repo.reference`, upstream is set (logged, non-fatal), then `Toast`
+     and `Upstream` events are sent. The shallow-path `update_tips`
+     callback must stay a no-op for the same reason.
+
 ## History / why things look the way they do
 
 - The original design kept an incremental per-hunk "reconciliation"
