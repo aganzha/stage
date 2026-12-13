@@ -11,6 +11,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
+use std::process::Command;
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -281,6 +282,228 @@ pub fn update_remote(path: PathBuf, sender: Sender<crate::Event>) -> Result<(), 
     Ok(())
 }
 
+#[derive(Debug)]
+pub enum ShallowPushError {
+    // shallow trick could not even be prepared.
+    // caller should fall back to the classic direct push
+    Setup(git2::Error),
+    // push itself failed (authorization, hooks, non fast forward)
+    Push(RemoteResponse),
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        debug!("removing shallow clone dir {:?}", self.0);
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+// Push takes enormous amount of time on huge repos: libgit2 opens the
+// boundary commit's root tree and recursively inflates every tree object
+// beneath it for every commit between tip and merge base to build the
+// pack. In a monorepo with many packs (often through alternates) that is
+// megabytes of tree entries and minutes of work.
+//
+// Trick: make a depth-1 (shallow) clone of this very local repo into a
+// temp dir (fast, local transport over file://), then push from that
+// shallow clone to the real remote. The remote already has everything
+// below the merge base, so the shallow snapshot contains exactly the
+// objects the remote is missing. Requires git server side >= 1.9.
+// libgit2 handles shallow repos during push:
+// https://github.com/libgit2/libgit2/issues/6973
+fn shallow_push(
+    path: PathBuf,
+    remote_name: String,
+    remote_ref: String,
+    tracking_remote: bool,
+    sender: Sender<crate::Event>,
+) -> std::result::Result<(), ShallowPushError> {
+    let repo = git2::Repository::open(path.clone()).map_err(ShallowPushError::Setup)?;
+
+    let head_ref = repo.head().map_err(ShallowPushError::Setup)?;
+    if !head_ref.is_branch() {
+        return Err(ShallowPushError::Setup(git2::Error::from_str(
+            "head ref is not a branch",
+        )));
+    }
+    let head_ref_name = head_ref
+        .name()
+        .ok_or_else(|| ShallowPushError::Setup(git2::Error::from_str("head ref has no name")))?
+        .to_string();
+    let branch_short = head_ref
+        .shorthand()
+        .ok_or_else(|| {
+            ShallowPushError::Setup(git2::Error::from_str("head ref has no shorthand"))
+        })?
+        .to_string();
+    let mut branch = git2::Branch::wrap(head_ref);
+
+    let refspec = format!("{}:refs/heads/{}", head_ref_name, remote_ref);
+    trace!("shallow_push. refspec {}", refspec);
+
+    let remote_url = {
+        let remote = repo
+            .find_remote(&remote_name)
+            .map_err(ShallowPushError::Setup)?;
+        remote
+            .url()
+            .map(|u| u.to_string())
+            .ok_or_else(|| {
+                ShallowPushError::Setup(git2::Error::from_str(
+                    "remote has no url configured",
+                ))
+            })?
+    };
+
+    let workdir = repo
+        .workdir()
+        .ok_or_else(|| ShallowPushError::Setup(git2::Error::from_str("repo has no workdir")))?
+        .canonicalize()
+        .map_err(|err| ShallowPushError::Setup(git2::Error::from_str(&err.to_string())))?;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "stage-shallow-push-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _guard = TempDirGuard(tmp.clone());
+
+    // file:// is essential: a clone from a plain local path ignores the
+    // depth setting (it just hardlinks/copies the odb).
+    // And it can not be done with libgit2 either: its local transport
+    // has no shallow fetch support ("shallow fetch is not supported by
+    // the local transport"). So the clone step is done with git cli -
+    // it is purely local, no network and no credentials involved.
+    // The push below is still done with libgit2 over ssh from the
+    // shallow clone.
+    let clone_url = format!("file://{}", workdir.display());
+    let tmp_str = tmp
+        .to_str()
+        .ok_or_else(|| ShallowPushError::Setup(git2::Error::from_str("temp path is not utf8")))?
+        .to_string();
+    let clone_output = match Command::new("git")
+        .args([
+            "clone",
+            "--depth",
+            "1",
+            "--single-branch",
+            "--no-checkout",
+            "-b",
+            &branch_short,
+            &clone_url,
+            &tmp_str,
+        ])
+        .output()
+    {
+        Ok(output) => output,
+        Err(err) => {
+            return Err(ShallowPushError::Setup(git2::Error::from_str(&format!(
+                "cant spawn git for shallow clone: {}",
+                err
+            ))))
+        }
+    };
+    if !clone_output.status.success() {
+        debug!(
+            "shallow clone failed: {}",
+            String::from_utf8_lossy(&clone_output.stderr)
+        );
+        return Err(ShallowPushError::Setup(git2::Error::from_str(
+            "git clone for shallow push failed",
+        )));
+    }
+    trace!(
+        "shallow clone output: {}",
+        String::from_utf8_lossy(&clone_output.stderr)
+    );
+    debug!("shallow clone created at {:?}", tmp);
+
+    let clone = git2::Repository::open(&tmp).map_err(ShallowPushError::Setup)?;
+
+    clone
+        .remote_set_url("origin", &remote_url)
+        .map_err(ShallowPushError::Setup)?;
+
+    let (mut remote, authorizer) = make_authorized_remote(
+        &clone,
+        "origin",
+        git2::Direction::Push,
+        Authorizer::default(),
+        sender.clone(),
+    )
+    .map_err(ShallowPushError::Push)?;
+
+    let mut opts = git2::PushOptions::new();
+    let mut callbacks = authorizer.callbacks();
+
+    callbacks.update_tips({
+        let remote_ref = remote_ref.clone();
+        let remote_name = remote_name.clone();
+        let path = path.clone();
+        let sender = sender.clone();
+        move |updated_ref, oid1, oid2| {
+            debug!(
+                "updated local references {:?} {:?} {:?}",
+                updated_ref, oid1, oid2
+            );
+            if tracking_remote {
+                let refspec = format!("{}/{}", remote_name, &remote_ref);
+                branch
+                    .set_upstream(Some(&refspec))
+                    .expect("cant set upstream");
+            }
+            sender
+                .send_blocking(crate::Event::Toast((String::from(updated_ref), true)))
+                .expect("cant send through channel");
+            match get_upstream(path.clone()) {
+                Ok(head) => {
+                    sender
+                        .send_blocking(crate::Event::Upstream(Some(head)))
+                        .expect("Could not send through channel");
+                }
+                Err(err) => {
+                    debug!("cant get Upstream {:?}", err);
+                    sender
+                        .send_blocking(crate::Event::Upstream(None))
+                        .expect("Could not send through channel");
+                }
+            }
+            true
+        }
+    });
+
+    let response = set_remote_callbacks(&mut callbacks);
+    opts.remote_callbacks(callbacks);
+    opts.packbuilder_parallelism(8);
+
+    let result = remote.push(&[refspec.as_str()], Some(&mut opts));
+    let mut rr = response.borrow_mut();
+
+    match &result {
+        Ok(_) => {}
+        Err(error) => {
+            if rr.error.is_none() {
+                rr.error.replace(error.message().to_string());
+            }
+        }
+    }
+    if let Some(error) = &rr.error {
+        let mut response_result = RemoteResponse::default();
+        response_result.error.replace(error.clone());
+        if let Some(body) = &rr.body {
+            response_result.body.replace(body.clone());
+        }
+        return Err(ShallowPushError::Push(response_result));
+    }
+    Ok(())
+}
+
 pub fn push(
     path: PathBuf,
     remote_name: String,
@@ -302,6 +525,27 @@ pub fn push(
 
     trace!("push. refspec {}", refspec);
     let mut branch = git2::Branch::wrap(head_ref);
+
+    // tags have no deep history beneath them - direct push is fine there.
+    // everything else: try fast shallow clone trick first
+    if !is_tag {
+        match shallow_push(
+            path.clone(),
+            remote_name.clone(),
+            remote_ref.clone(),
+            tracking_remote,
+            sender.clone(),
+        ) {
+            Ok(()) => return Ok(()),
+            Err(ShallowPushError::Push(rr)) => return Err(rr),
+            Err(ShallowPushError::Setup(err)) => {
+                debug!(
+                    "shallow push setup failed ({}), falling back to direct push",
+                    err
+                );
+            }
+        }
+    }
 
     let (mut remote, authorizer) = make_authorized_remote(
         &repo,
