@@ -87,6 +87,29 @@ Two patterns:
   If the section did not exist before and the new diff is not empty,
   `auto_expand()` expands its first file.
 
+- **Untracked — fast paths before the erase-then-render**
+  (`update_untracked`): untracked files have no hunks, so a section is
+  fully described by its ordered list of file paths. Two shortcuts run
+  before the generic machinery:
+  1. *no-op guard*: if the new path list equals the rendered one, return
+     without touching the buffer at all. This swallows duplicate updates
+     (the model update sent by `op.rs` Kill is followed ~300 ms later by
+     the monitor-triggered one) with zero flicker;
+  2. *targeted update*: erase only the `File` views whose paths
+     disappeared, and adopt the `View` of every surviving file
+     (`fresh.view = old.view.clone()` — keeps `Settled(line_no)`). During
+     the next render walk survivors hit the `Skip` branch (line numbers
+     refresh as the walk passes them) and new files insert below the
+     header. The section header, sibling files and everything below are
+     never erased, so `erase_counter` math cannot disturb other sections.
+
+  The generic erase-then-render path still runs for section
+  appear/disappear (None↔Some) — and for staged/unstaged/conflicted.
+
+  Note: untracked files are filtered per repo path against the gio
+  `Settings` key `ignored` (`HashMap<repo_path, Vec<file_path>>`) right in
+  `update_untracked` — the "Hide" answer of the Kill dialog writes there.
+
 This replaced the old "reconciliation" (enrich_view) machinery, which tried
 to reuse rendered hunks (matching by `old_start`/`new_start`, adopting view
 state, zipping lines positionally). It was removed as buggy and complex —
@@ -174,6 +197,34 @@ keyed by path and always survives.
 
 ## Gotchas / important details
 
+- **Untracked Kill double update**: `StageOp::Kill` on an untracked file
+  (op.rs) deletes it from disk *without* locking monitors
+  (`stage_via_apply` does `Event::LockMonitors(true)`; the untracked Kill
+  does not). The deletion therefore fires the gio `FileMonitor` and, after
+  the 300 ms debounce, produces a second `Event::Untracked` on top of the
+  model update Kill sends itself. Deleting a directory is worse:
+  `remove_dir_all` yields several Deleted events → several distinct files
+  in the debounce window → full refresh (`get_current_repo_status`), which
+  also rebuilds Staged/Unstaged. The no-op guard in `update_untracked`
+  absorbs the duplicate section update; the full refresh is still fully
+  re-rendering (its erase-then-render is fine, just not incremental).
+- **`last_op` / cursor restoration**: every issued `StageOp` stores a
+  `LastOp { op, cursor_position, desired_diff_kind }` into
+  `Status.last_op` *before* the async git work. When the resulting events
+  re-render a section, `choose_cursor_position` (op.rs) matches `last_op`
+  against the `render_diff_kind` currently being rendered and moves the
+  cursor to the surviving file/hunk (walking file/hunk indexes downward
+  from the recorded one — the operated-on item is usually gone), or to the
+  *opposite* diff (`put_cursor_on_opposite_diff`); if the opposite diff is
+  not rendered yet, `last_op.desire(kind)` keeps it alive for a later
+  render pass. `last_op` is consumed (`take()`) the moment the cursor
+  lands. Do not clear `last_op` earlier — the staged/unstaged events
+  arrive one by one and each render pass needs it.
+- **View adoption requires path stability**: the targeted untracked update
+  (and `reconciliation`) both key on file `path`. Adopting a `View`
+  transfers `Settled(line_no)` which is stale until the render walk
+  refreshes it — safe only because the walk always follows the same
+  top-to-bottom order and `Skip` updates the line number.
 - **`Display`/`Switch` interplay**: `needs_child_render` consumes pending
   expand/collapse; `apply_child_expand_op` (from `toggle()` during click/
   expand events) marks children `Trashed`/revives them. `ExpandOp` events
@@ -208,6 +259,42 @@ keyed by path and always survives.
 - **Tests**: `status_view/tests.rs` (gtk4 tests build a real TextBuffer and
   render into it), `git/test_conflict.rs`.gtk4 tests render sections and
   assert on buffer content and per-node `get_line_no()` values.
+
+## Operations (op.rs)
+
+`stage_op` resolves the op against the current `CursorPosition`
+(`resolve_stage_op` maps e.g. `CursorLine(Unstaged, f, h, _)` + `Stage` to
+`(DiffKind, file path, hunk header)` — the narrower the cursor, the more
+precise the git op):
+
+- **Untracked** — `Stage`: `stage_untracked` adds the file to the index and
+  triggers a full refresh. `Kill`: shows the Hide-or-Delete danger dialog
+  (`CustomResponseDangerDialog`); *Hide* stores the path in the
+  `ignored` gio settings (per repo) — the file stays on disk and is
+  filtered out of every later `update_untracked`; *Delete* removes the
+  file/dir with `std::fs` and sends `Event::Untracked` with a locally
+  patched model (see the double-update gotcha above).
+- **Staged/Unstaged** — `stage_via_apply`: builds the diff matching the op
+  (`Stage` → `diff_index_to_workdir`, `Unstage` → reversed
+  `diff_tree_to_index`, `Kill` → reversed `diff_index_to_workdir`), then
+  `repo.apply` with a `hunk_callback` (header equality — reversed headers
+  for Unstage/Kill) and a `delta_callback` (path equality), applying to
+  `Index` or `WorkDir`. Locks monitors first via `Event::LockMonitors(true)`
+  so its own index/workdir writes do not retrigger the monitor.
+- **Conflicted** — resolved from `CursorLine`: if the line is a side of a
+  conflict hunk with markers, `choose_conflict_side_of_hunk` stages that
+  side; otherwise `try_finalize_conflict` (should not happen — the click
+  routing normally handles it).
+- **`apply_op`** (`ApplyOp::CherryPick/Revert/Stash`) — builds a dialog
+  with optional "no commit", "only this file", "only this hunk" switch
+  rows (hunk implies file); partial application goes to
+  `commit::partial_apply`, whole-commit paths to `commit::apply` or
+  `stash::apply`.
+
+Every successful op ends with a full `get_current_repo_status` (often via
+`DeferRefresh::drop`), so the section events arrive one-by-one and are
+rendered individually; `last_op` (see gotchas) keeps the cursor in place
+across those successive renders.
 
 ## Remote operations (git/remote.rs)
 
@@ -275,4 +362,16 @@ keyed by path and always survives.
   Removed in favor of erase-then-render per section with a small
   expansion-state snapshot; the full-refresh path was already in use for
   multi-file monitor events, so worst-case behavior did not regress.
+- The untracked fast paths (no-op guard + targeted per-file erase/adopt)
+  were added after the generic erase-then-render caused visible flicker on
+  every untracked refresh: the section header and all remaining files were
+  erased and re-inserted on each monitor event. The re-introduction of
+  view adoption is safe here only because untracked files have no hunks and
+  no per-line content to reconcile — the previous full reconciliation was
+  removed for doing exactly this with hunks (headers churn, positional
+  zip desyncs). If you ever extend the targeted path to staged/unstaged,
+  remember: hunks must be matched by header (it includes the `@@ @@`
+  context suffix and churns on real edits), and `Line.content_idx` points
+  into the old `hunk.buf` — do not adopt a hunk view without replacing the
+  whole hunk.
 

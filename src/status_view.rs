@@ -513,6 +513,53 @@ impl Status {
             untracked = None;
         }
 
+        // Untracked files have no hunks, so the section is fully described
+        // by the list of file paths. When it did not change - there is
+        // nothing to do. This swallows duplicate updates (e.g. our own model
+        // update from op.rs Kill followed by a monitor-triggered one)
+        // without touching the buffer - no flicker.
+        if let (Some(rendered), Some(new)) = (&self.untracked, &untracked) {
+            if rendered.files.len() == new.files.len()
+                && rendered
+                    .files
+                    .iter()
+                    .zip(new.files.iter())
+                    .all(|(old, fresh)| old.path == fresh.path)
+            {
+                return;
+            }
+        }
+
+        // Targeted update: erase only the files that are gone, adopt views
+        // of the surviving ones (they are skipped in place during the render
+        // walk, which also refreshes their line numbers) and let render
+        // insert the new ones. The section header, sibling files and other
+        // sections are never erased, so nothing blinks.
+        let mut targeted = false;
+        if let (Some(rendered), Some(new)) = (&self.untracked, untracked.as_mut()) {
+            let buffer = &txt.buffer();
+            for old_file in &rendered.files {
+                if !new.files.iter().any(|f| f.path == old_file.path) {
+                    old_file.erase(buffer, context);
+                }
+            }
+            for fresh in new.files.iter_mut() {
+                if let Some(old) = rendered.files.iter().find(|f| f.path == fresh.path) {
+                    fresh.view = old.view.clone();
+                }
+            }
+            // The section header is never erased in the targeted path -
+            // adopt its view too, otherwise the fresh Diff renders
+            // (inserts) the header a second time below the old one.
+            new.view = rendered.view.clone();
+            targeted = true;
+        }
+        if targeted {
+            self.untracked = untracked;
+            self.render(txt, Some(DiffKind::Untracked), context);
+            return;
+        }
+
         let mut render_required = false;
 
         if let Some(rendered) = &self.untracked {
