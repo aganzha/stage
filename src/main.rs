@@ -180,8 +180,15 @@ fn main() -> glib::ExitCode {
         style_context_add_provider_for_display(&display, &provider, STYLE_PROVIDER_PRIORITY_USER);
     });
     app.connect_startup(|_| {
-        gio::resources_register_include!("gresources.compiled")
-            .expect("Failed to register resources.");
+        // gresources.compiled is compiled by hand into src/ (next to main.rs),
+        // so we include it directly. resources_register_include! would demand
+        // OUT_DIR (it does include_bytes!(concat!(env!("OUT_DIR"), ...))),
+        // which is only defined when the crate has a build script - we don't.
+        let resource = gio::Resource::from_data(&glib::Bytes::from(include_bytes!(
+            "gresources.compiled"
+        )))
+        .expect("Failed to load resources.");
+        gio::resources_register(&resource);
     });
 
     let initial_path: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(None));
